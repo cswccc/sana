@@ -1,3 +1,0 @@
-Requested resume but no checkpoint found; starting fresh.
-training:   6%|█████████▎                                                                                                                                        | 1273/20000 [08:56<2:03:24,  2.53it/s]
-Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_001000

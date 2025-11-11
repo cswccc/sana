@@ -1,2 +1,0 @@
-training:   5%|██                                       | 1005/20000 [11:19<10:59:28,  2.08s/it]
-Saving checkpoint to: ./output_sana_ipadapter/ckpts/step_001000

@@ -16,6 +16,7 @@ dataset/
 runs/
 outputs/
 checkpoints/
+wandb/
 pretrained_weights/
 *.ckpt
 *.pt
