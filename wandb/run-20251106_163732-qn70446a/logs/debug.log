@@ -1,0 +1,24 @@
+2025-11-06 16:37:32,917 INFO    MainThread:2448470 [wandb_setup.py:_flush():81] Current SDK version is 0.22.3
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_setup.py:_flush():81] Configure stats pid to 2448470
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_setup.py:_flush():81] Loading settings from /home/mjz/.config/wandb/settings
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_setup.py:_flush():81] Loading settings from /home/mjz/mjz/referencenet_sana/wandb/settings
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_setup.py:_flush():81] Loading settings from environment variables
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_init.py:setup_run_log_directory():706] Logging user logs to /home/mjz/mjz/referencenet_sana/wandb/run-20251106_163732-qn70446a/logs/debug.log
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_init.py:setup_run_log_directory():707] Logging internal logs to /home/mjz/mjz/referencenet_sana/wandb/run-20251106_163732-qn70446a/logs/debug-internal.log
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_init.py:init():833] calling init triggers
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_init.py:init():838] wandb.init called with sweep_config: {}
+config: {'_wandb': {}}
+2025-11-06 16:37:32,918 INFO    MainThread:2448470 [wandb_init.py:init():881] starting backend
+2025-11-06 16:37:33,199 INFO    MainThread:2448470 [wandb_init.py:init():884] sending inform_init request
+2025-11-06 16:37:33,277 INFO    MainThread:2448470 [wandb_init.py:init():892] backend started and connected
+2025-11-06 16:37:33,284 INFO    MainThread:2448470 [wandb_init.py:init():962] updated telemetry
+2025-11-06 16:37:33,286 INFO    MainThread:2448470 [wandb_init.py:init():986] communicating run to backend with 90.0 second timeout
+2025-11-06 16:37:34,267 INFO    MainThread:2448470 [wandb_init.py:init():1033] starting run threads in backend
+2025-11-06 16:37:34,452 INFO    MainThread:2448470 [wandb_run.py:_console_start():2506] atexit reg
+2025-11-06 16:37:34,452 INFO    MainThread:2448470 [wandb_run.py:_redirect():2354] redirect: wrap_raw
+2025-11-06 16:37:34,452 INFO    MainThread:2448470 [wandb_run.py:_redirect():2423] Wrapping output streams.
+2025-11-06 16:37:34,452 INFO    MainThread:2448470 [wandb_run.py:_redirect():2446] Redirects installed.
+2025-11-06 16:37:34,455 INFO    MainThread:2448470 [wandb_init.py:init():1073] run started, returning control to user process
+2025-11-06 16:37:34,456 INFO    MainThread:2448470 [wandb_run.py:_config_callback():1390] config_cb None None {'model_id': 'pretrained_weights/sana', 'out_dir': './runs/sana_ipadapter', 'image_size': 256, 'batch_size': 2, 'grad_accum_steps': 1, 'max_steps': 20000, 'lr': 0.0001, 'weight_decay': 0.0, 'mixed_precision': 'bf16', 'seed': 1337, 'caption_channels': 2304, 'txt_len': 0, 'id_tokens': 8, 'smpl_tokens': 4, 'use_smpl_tokens': True, 'max_timesteps': 1.5708, 'guidance_scale': 4.5, 'lora_rank': 8, 'lora_alpha': 16, 'lora_dropout': 0.0, 'log_every': 100, 'vis_every': 500, 'vis_n': 1, 'wandb_project': 'gait-vt', 'wandb_run_name': None, 'wandb_off': False, 'ckpt_dir': './runs/sana_ipadapter/ckpts', 'save_every': 1000, 'keep_last': 1, 'resume': 'auto'}
+2025-11-06 18:30:06,373 INFO    wandb-AsyncioManager-main:2448470 [service_client.py:_forward_responses():80] Reached EOF.
+2025-11-06 18:30:06,373 INFO    wandb-AsyncioManager-main:2448470 [mailbox.py:close():137] Closing mailbox, abandoning 1 handles.

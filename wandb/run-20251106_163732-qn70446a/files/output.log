@@ -1,0 +1,40 @@
+Resuming from checkpoint: ./runs/sana_ipadapter/ckpts/step_001000
+training: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 20000/20000 [1:52:10<00:00,  7.29s/it]Traceback (most recent call last):
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_002000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_003000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_004000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_005000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_006000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_007000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_008000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_009000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_010000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_011000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_012000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_013000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_014000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_015000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_016000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_017000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_018000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_019000
+Saving checkpoint to: ./runs/sana_ipadapter/ckpts/step_020000
+  File "/home/mjz/mjz/referencenet_sana/stage1_train_idadapter.py", line 849, in <module>
+    main()
+  File "/home/mjz/mjz/referencenet_sana/stage1_train_idadapter.py", line 846, in main
+    train(cfg, data)
+  File "/home/mjz/mjz/referencenet_sana/stage1_train_idadapter.py", line 745, in train
+    transformer.save_pretrained(save_dir)  # includes PEFT adapter
+  File "/home/mjz/miniconda3/envs/opengait_tcl/lib/python3.9/site-packages/torch/nn/modules/module.py", line 1962, in __getattr__
+    raise AttributeError(
+AttributeError: 'DistributedDataParallel' object has no attribute 'save_pretrained'
+[rank0]: Traceback (most recent call last):
+[rank0]:   File "/home/mjz/mjz/referencenet_sana/stage1_train_idadapter.py", line 849, in <module>
+[rank0]:     main()
+[rank0]:   File "/home/mjz/mjz/referencenet_sana/stage1_train_idadapter.py", line 846, in main
+[rank0]:     train(cfg, data)
+[rank0]:   File "/home/mjz/mjz/referencenet_sana/stage1_train_idadapter.py", line 745, in train
+[rank0]:     transformer.save_pretrained(save_dir)  # includes PEFT adapter
+[rank0]:   File "/home/mjz/miniconda3/envs/opengait_tcl/lib/python3.9/site-packages/torch/nn/modules/module.py", line 1962, in __getattr__
+[rank0]:     raise AttributeError(
+[rank0]: AttributeError: 'DistributedDataParallel' object has no attribute 'save_pretrained'

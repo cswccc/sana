@@ -1,0 +1,20 @@
+{"time":"2025-11-06T16:37:33.278958734+08:00","level":"INFO","msg":"stream: starting","core version":"0.22.3"}
+{"time":"2025-11-06T16:37:33.854119038+08:00","level":"INFO","msg":"stream: created new stream","id":"qn70446a"}
+{"time":"2025-11-06T16:37:33.854262686+08:00","level":"INFO","msg":"handler: started","stream_id":"qn70446a"}
+{"time":"2025-11-06T16:37:33.854514023+08:00","level":"INFO","msg":"stream: started","id":"qn70446a"}
+{"time":"2025-11-06T16:37:33.854543203+08:00","level":"INFO","msg":"writer: started","stream_id":"qn70446a"}
+{"time":"2025-11-06T16:37:33.854571222+08:00","level":"INFO","msg":"sender: started","stream_id":"qn70446a"}
+{"time":"2025-11-06T16:54:03.348850199+08:00","level":"INFO","msg":"flowcontrol: backed up, offloading to disk","recordNumber":2978}
+{"time":"2025-11-06T16:54:04.076664064+08:00","level":"INFO","msg":"flowcontrol: unblocked","totalOffloaded":3}
+{"time":"2025-11-06T18:06:49.274306329+08:00","level":"INFO","msg":"flowcontrol: backed up, offloading to disk","recordNumber":16287}
+{"time":"2025-11-06T18:06:56.056813146+08:00","level":"INFO","msg":"api: retrying HTTP error","status":500,"url":"https://api.wandb.ai/graphql","body":"{\"errors\":[{\"message\":\"context deadline exceeded\",\"path\":[\"project\",\"run\"]}],\"data\":{\"project\":{\"run\":null}}}"}
+{"time":"2025-11-06T18:07:13.230150623+08:00","level":"INFO","msg":"flowcontrol: unblocked","totalOffloaded":80}
+{"time":"2025-11-06T18:17:48.298036077+08:00","level":"INFO","msg":"flowcontrol: backed up, offloading to disk","recordNumber":18358}
+{"time":"2025-11-06T18:17:50.393899854+08:00","level":"INFO","msg":"flowcontrol: unblocked","totalOffloaded":9}
+{"time":"2025-11-06T18:28:51.912592256+08:00","level":"INFO","msg":"flowcontrol: backed up, offloading to disk","recordNumber":20381}
+{"time":"2025-11-06T18:28:53.336539016+08:00","level":"INFO","msg":"flowcontrol: unblocked","totalOffloaded":5}
+{"time":"2025-11-06T18:30:06.373506019+08:00","level":"INFO","msg":"stream: closing","id":"qn70446a"}
+{"time":"2025-11-06T18:30:07.163577785+08:00","level":"INFO","msg":"fileTransfer: Close: file transfer manager closed"}
+{"time":"2025-11-06T18:30:08.152039213+08:00","level":"INFO","msg":"handler: closed","stream_id":"qn70446a"}
+{"time":"2025-11-06T18:30:08.152178602+08:00","level":"INFO","msg":"sender: closed","stream_id":"qn70446a"}
+{"time":"2025-11-06T18:30:08.152210052+08:00","level":"INFO","msg":"stream: closed","id":"qn70446a"}

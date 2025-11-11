@@ -1,0 +1,99 @@
+{
+  "os":  "Linux-6.14.0-33-generic-x86_64-with-glibc2.39",
+  "python":  "CPython 3.12.12",
+  "startedAt":  "2025-11-07T14:50:43.874514Z",
+  "args":  [
+    "--rgb-root",
+    "data/scf/SUSTech1K-seq",
+    "--smpl-root",
+    "data/scf/SUSTech1K-seq-smplx-rendered-mesh",
+    "--bbox-root",
+    "data/scf/SUSTech1K-seq-bbox",
+    "--partition",
+    "data/SUSTech1K.json",
+    "--model-id",
+    "pretrained_weights/sana",
+    "--output-dir",
+    "./runs/sana_ipadapter_bs16_imgs512_accumulate4",
+    "--image-size",
+    "512",
+    "--batch-size",
+    "16",
+    "--grad-accum-steps",
+    "4",
+    "--max-steps",
+    "20000",
+    "--lr",
+    "1e-4",
+    "--mixed-precision",
+    "bf16",
+    "--use-smpl-tokens",
+    "--id-tokens",
+    "8",
+    "--smpl-tokens",
+    "4",
+    "--wandb-project",
+    "gait-vt",
+    "--save-every",
+    "1000"
+  ],
+  "program":  "/data3/csw/referencenet_sana/stage1_train_idadapter.py",
+  "codePath":  "stage1_train_idadapter.py",
+  "codePathLocal":  "stage1_train_idadapter.py",
+  "email":  "3344767250@qq.com",
+  "root":  "/data3/csw/referencenet_sana",
+  "host":  "4GPUServer",
+  "executable":  "/home/cswccc/anaconda3/envs/sana/bin/python3.12",
+  "cpu_count":  64,
+  "cpu_count_logical":  128,
+  "gpu":  "NVIDIA RTX 5880 Ada Generation",
+  "gpu_count":  5,
+  "disk":  {
+    "/":  {
+      "total":  "3778190245888",
+      "used":  "1382785208320"
+    }
+  },
+  "memory":  {
+    "total":  "507029168128"
+  },
+  "gpu_nvidia":  [
+    {
+      "name":  "NVIDIA RTX 5880 Ada Generation",
+      "memoryTotal":  "51527024640",
+      "cudaCores":  14080,
+      "architecture":  "Ada",
+      "uuid":  "GPU-95870e81-67bf-174f-830c-b46bee3f7909"
+    },
+    {
+      "name":  "NVIDIA A40",
+      "memoryTotal":  "48305799168",
+      "cudaCores":  10752,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-dcbc981b-e4a0-084e-2c29-fe18d20627d5"
+    },
+    {
+      "name":  "NVIDIA A40",
+      "memoryTotal":  "48305799168",
+      "cudaCores":  10752,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-38e34a67-1a6c-f28f-3d6d-0b64d3f1a1ec"
+    },
+    {
+      "name":  "NVIDIA A40",
+      "memoryTotal":  "48305799168",
+      "cudaCores":  10752,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-dca52dd1-00a4-017c-0a57-25cf932cab8a"
+    },
+    {
+      "name":  "NVIDIA A40",
+      "memoryTotal":  "48305799168",
+      "cudaCores":  10752,
+      "architecture":  "Ampere",
+      "uuid":  "GPU-a2a685a8-d832-27b6-52e7-ae968668a282"
+    }
+  ],
+  "cudaVersion":  "12.9",
+  "writerId":  "rls2fkgr2o5ziwxfjsk4qkn5kcqudlwf"
+}

@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# IDE
+.vscode/
+.idea/
+
+# 大文件/临时数据
+data/
+dataset/
+runs/
+outputs/
+checkpoints/
+pretrained_weights/
+*.ckpt
+*.pt
+*.safetensors
+*.bin
