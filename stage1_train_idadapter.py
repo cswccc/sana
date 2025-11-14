@@ -486,6 +486,126 @@ def compute_density_for_timestep_sampling_scm(
     u = torch.atan(sigma / float(sigma_data))
     return u  # shape: [B]
 
+
+# ---------------- Inference-like Visualization ----------------
+@torch.no_grad()
+def sample_inference_like(
+    accelerator: Accelerator,
+    transformer: SanaTransformer2DModel,
+    vae: AutoencoderDC,
+    scheduler: DPMSolverMultistepScheduler,
+    id_proj: IPImageProjector,
+    smpl_proj: Optional[ImageToCaptionProjector],
+    clip_model: CLIPVisionModelWithProjection,
+    clip_proc: CLIPImageProcessor,
+    batch: dict,
+    cfg: TrainConfig,
+    model_dtype: torch.dtype,
+):
+    device = accelerator.device
+
+    transformer_unwrapped = accelerator.unwrap_model(transformer)
+    was_train = transformer_unwrapped.training
+    transformer_unwrapped.eval()
+    vae.eval()
+    clip_model.eval()
+
+    try:
+        rgb = batch["rgb_img"].to(device)
+        smpl = batch["smpl_img"].to(device)
+        ref = batch["ref_img"].to(device)
+
+        B = min(cfg.vis_n, rgb.shape[0])
+        rgb, smpl, ref = rgb[:B], smpl[:B], ref[:B]
+
+        ref_pils = [unnorm_minus1_1_to_pil(ref[i]) for i in range(B)]
+        ref_inputs = clip_proc(images=ref_pils, return_tensors="pt").to(device)
+        ref_feat = clip_model(**ref_inputs).image_embeds
+
+        if cfg.use_smpl_tokens and smpl_proj is not None:
+            smpl_pils = [unnorm_minus1_1_to_pil(smpl[i]) for i in range(B)]
+            smpl_inputs = clip_proc(images=smpl_pils, return_tensors="pt").to(device)
+            smpl_feat = clip_model(**smpl_inputs).image_embeds
+        else:
+            smpl_feat = None
+
+        id_tokens = id_proj(ref_feat.to(next(id_proj.parameters()).dtype))
+        if cfg.use_smpl_tokens and smpl_proj is not None and smpl_feat is not None:
+            smpl_tokens = smpl_proj(smpl_feat.to(next(smpl_proj.parameters()).dtype))
+            cond_tokens = torch.cat([id_tokens, smpl_tokens], dim=1)
+        else:
+            cond_tokens = id_tokens
+        cond_tokens = cond_tokens.to(model_dtype)
+
+        if cfg.txt_len > 0:
+            txt_tokens = torch.zeros(B, cfg.txt_len, cfg.caption_channels, device=device, dtype=model_dtype)
+            cond_tokens = torch.cat([txt_tokens, cond_tokens], dim=1)
+
+        enc_mask = torch.ones(B, cond_tokens.shape[1], device=device, dtype=torch.long)
+
+        timesteps, _ = retrieve_timesteps(
+            scheduler,
+            num_inference_steps=cfg.sample_steps,
+            device=device,
+            max_timesteps=cfg.sample_max_timesteps,
+            intermediate_timesteps=cfg.sample_intermediate_t,
+        )
+        timesteps = timesteps[:-1]
+
+        sigma_data = scheduler.config.sigma_data
+        vae_scale = 2 ** (len(vae.config.encoder_block_out_channels) - 1)
+        H = cfg.image_size // vae_scale
+        W = cfg.image_size // vae_scale
+        latent_ch = transformer_unwrapped.config.in_channels
+
+        latents = torch.randn(B, latent_ch, H, W, device=device, dtype=torch.float32) * sigma_data
+
+        if bool(getattr(transformer_unwrapped.config, "guidance_embeds", False)):
+            g_scale = cfg.guidance_scale * float(getattr(transformer_unwrapped.config, "guidance_embeds_scale", 1.0))
+            guidance = torch.full((B,), g_scale, device=device, dtype=model_dtype)
+        else:
+            guidance = None
+
+        for t in timesteps:
+            timestep = t.expand(B).to(device)
+            latents_model_input = latents / sigma_data
+
+            scm = torch.sin(timestep) / (torch.cos(timestep) + torch.sin(timestep))
+            s = scm.view(B, 1, 1, 1)
+            latent_model_input = latents_model_input * torch.sqrt(s**2 + (1.0 - s) ** 2)
+
+            out = transformer_unwrapped(
+                hidden_states=latent_model_input.to(model_dtype),
+                encoder_hidden_states=cond_tokens,
+                encoder_attention_mask=enc_mask,
+                guidance=guidance,
+                timestep=scm,
+                return_dict=False,
+            )
+            eps_prime = out[0] if isinstance(out, (tuple, list)) else out.sample
+
+            eps = ((1.0 - 2.0 * s) * latent_model_input +
+                   (1.0 - 2.0 * s + 2.0 * s**2) * eps_prime) / torch.sqrt(s**2 + (1.0 - s) ** 2)
+            eps = eps.float() * sigma_data
+
+            latents, denoised = scheduler.step(eps, timestep, latents, return_dict=False)
+
+        latents = denoised / sigma_data
+        latents = (latents / vae.config.scaling_factor).to(vae.dtype)
+        imgs = vae.decode(latents, return_dict=False)[0].float().clamp(-1, 1)
+
+        gt_pils = [unnorm_minus1_1_to_pil(rgb[i]) for i in range(B)]
+        ref_out = [unnorm_minus1_1_to_pil(ref[i]) for i in range(B)]
+        smpl_out = [unnorm_minus1_1_to_pil(smpl[i]) for i in range(B)]
+        pred_pils = [unnorm_minus1_1_to_pil(imgs[i]) for i in range(B)]
+
+        return ref_out, smpl_out, gt_pils, pred_pils
+
+    finally:
+        transformer_unwrapped.train(was_train)
+        vae.eval()
+        clip_model.eval()
+
 # ------------------------------
 # Training
 # ------------------------------

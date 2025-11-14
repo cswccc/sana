@@ -297,6 +297,24 @@ def retrieve_timesteps(
         timesteps = scheduler.timesteps
 
     return timesteps, num_inference_steps
+
+def compute_density_for_timestep_sampling_scm(
+    batch_size: int,
+    logit_mean: float = 0.2,
+    logit_std: float = 1.6,
+    sigma_data: float = 0.5,
+    device: torch.device = torch.device("cpu"),
+):
+    """
+    与官方 train_sana_sprint_diffusers 一致：
+      sigma ~ LogNormal(mean=logit_mean, std=logit_std) （注意这里 mean/std 是对 log(sigma) 的正态）
+      u = atan(sigma / sigma_data)
+    返回：角度 u \in (0, pi/2)
+    """
+    sigma = torch.randn(batch_size, device=device) * logit_std + logit_mean  # N(mean, std)
+    sigma = sigma.exp()  # LogNormal
+    u = torch.atan(sigma / float(sigma_data))
+    return u  # shape: [B]
     
 @torch.no_grad()
 def infer_one_1step_img2img2(
@@ -304,9 +322,9 @@ def infer_one_1step_img2img2(
     transformer, vae, clip_model, clip_proc, id_proj, smpl_proj,
     max_timesteps: float, guidance_scale: float,
     out_base: str, device: torch.device, sigma_data: float,
-    scheduler  # <== 新增：直接把 main 里创建的 scheduler 传进来
+    scheduler
 ):
-    # ===== 条件 token（保持你的实现）=====
+    # ===== 条件 token =====
     ref_inputs  = clip_proc(images=[unnorm_minus1_1_to_pil(ref_img[0])],  return_tensors="pt").to(device)
     smpl_inputs = clip_proc(images=[unnorm_minus1_1_to_pil(smpl_img[0])], return_tensors="pt").to(device)
     ref_feat  = clip_model(**ref_inputs).image_embeds
@@ -317,6 +335,7 @@ def infer_one_1step_img2img2(
     B = cond_tokens.shape[0]
     enc_mask = torch.ones(B, cond_tokens.shape[1], device=device, dtype=torch.long)
 
+    # ===== guidance =====
     model_dtype = next(transformer.parameters()).dtype
     guidance_enabled = bool(getattr(transformer.config, "guidance_embeds", False))
     gs_in_model = float(getattr(transformer.config, "guidance_embeds_scale", 1.0))
@@ -325,22 +344,20 @@ def infer_one_1step_img2img2(
         if guidance_enabled else None
     )
 
-    # ===== SanaSprint：设置 scheduler timesteps（过滤掉不被支持的 kwargs）=====
+    # ===== timesteps =====
     num_inference_steps = 2
-    intermediate_timesteps = 1.3  # 与 SanaSprintPipeline 默认一致
+    intermediate_timesteps = 1.3
     sched_timesteps, num_inference_steps = retrieve_timesteps(
         scheduler,
         num_inference_steps=num_inference_steps,
         device=device,
-        # 不再把 max_timesteps / intermediate_timesteps 传进 scheduler
     )
-    # 关键修复：把 trigflow 切到 epsilon（标准 DPMSolver 不支持 trigflow）
     if getattr(scheduler.config, "prediction_type", None) == "trigflow":
         scheduler.register_to_config(prediction_type="epsilon")
     if hasattr(scheduler, "set_begin_index"):
         scheduler.set_begin_index(0)
 
-    # ===== 外部构造 SCM 角度时间轴（严格遵循 SanaSprint 的“步数+端点个数=+1”约定）=====
+    # ===== SCM 角度序列 =====
     if num_inference_steps == 2:
         angles = torch.tensor([0.0, float(intermediate_timesteps), float(max_timesteps)],
                               device=device, dtype=torch.float32)
@@ -348,7 +365,7 @@ def infer_one_1step_img2img2(
         angles = torch.linspace(0.0, float(max_timesteps), num_inference_steps + 1,
                                 device=device, dtype=torch.float32)
 
-    # ===== 初始化随机 latent（与 SanaSprint 一致）=====
+    # ===== 初始化 latent =====
     height, width = ref_img.shape[2], ref_img.shape[3]
     latent_channels = transformer.config.in_channels
     vae_scale_factor = 2 ** (len(vae.config.encoder_block_out_channels) - 1) \
@@ -357,10 +374,9 @@ def infer_one_1step_img2img2(
     latents = torch.randn(
         B, latent_channels, height // vae_scale_factor, width // vae_scale_factor,
         device=device, dtype=torch.float32
-    )
-    latents = latents * sigma_data
+    ) * sigma_data
 
-    # ===== 准备 scheduler.step 的可选参数 =====
+    # ===== scheduler.step 额外参数 =====
     def _prepare_extra_step_kwargs(scheduler_obj):
         extra = {}
         sig = set(inspect.signature(scheduler_obj.step).parameters.keys())
@@ -369,71 +385,67 @@ def infer_one_1step_img2img2(
         return extra
     extra_step_kwargs = _prepare_extra_step_kwargs(scheduler)
 
-    # ===== 去噪循环：用 scheduler 的时间表做 step，用 SCM 角度做变换 =====
+    # ===== 去噪循环 =====
     transformer_dtype = transformer.dtype
-    sched_loop  = sched_timesteps[:-1]   # 与 SanaSprint 相同：丢掉最后一个点
+    sched_loop  = sched_timesteps[:-1]
     angle_loop  = angles[:-1]
+    denoised_like = None
 
-    for i, (t_sched, t_angle) in enumerate(zip(sched_loop, angle_loop)):
-        # [B] 的 scheduler 时间步
-        timestep = t_sched.expand(latents.shape[0])
+    for t_sched, t_angle in zip(sched_loop, angle_loop):
+        timestep = compute_density_for_timestep_sampling_scm(
+            batch_size=latents.shape[0],
+            logit_mean=0.2,
+            logit_std=1.6,
+            sigma_data=sigma_data,
+            device=device,
+        )
+        # scheduler 时间步（1D）
+        # timestep = t_sched.expand(latents.shape[0])
+
         # x_t / sigma_data
         latents_model_input = latents / sigma_data
 
-        # SCM: s = sin(theta) / (cos(theta) + sin(theta))
-        s = torch.sin(t_angle) / (torch.cos(t_angle) + torch.sin(t_angle))   # 标量
-        s_b = s.repeat(latents.shape[0])                                     # [B]
-        s_bx = s_b.view(-1, 1, 1, 1)
+        # —— 关键修复：把 s 扩展成 [B] 一维 —— #
+        s_scalar = torch.sin(timestep) / (torch.cos(timestep) + torch.sin(timestep))  # 标量
+        s_b = s_scalar.expand(latents.shape[0]).to(dtype=transformer_dtype)        # [B]
+        s_bx = s_b.view(-1, 1, 1, 1)                                              # [B,1,1,1]
 
         denom = torch.sqrt(s_bx**2 + (1 - s_bx)**2)
         latent_model_input = latents_model_input * denom
 
-        # 一次前向
+        # 前向
         noise_pred = transformer(
             hidden_states=latent_model_input.to(dtype=transformer_dtype),
             encoder_hidden_states=cond_tokens.to(dtype=transformer_dtype),
             encoder_attention_mask=enc_mask,
             guidance=guidance_arg,
-            timestep=s_b.to(dtype=transformer_dtype),  # SanaSprint 的 `timestep` 传 s 而不是 t_sched
+            timestep=s_b,                     # ✅ 传 1D [B]，不再是标量
             return_dict=False,
         )[0]
 
-        # eps' -> eps，并还原到 sigma_data 尺度
+        # trigflow -> eps
         noise_pred = (
             (1 - 2 * s_bx) * latent_model_input
             + (1 - 2 * s_bx + 2 * s_bx**2) * noise_pred
         ) / denom
         noise_pred = noise_pred.float() * sigma_data
 
-        # # scheduler 一步
-        # latents, denoised = scheduler.step(
-        #     noise_pred, timestep, latents, return_dict=False, **extra_step_kwargs
-        # )
-        # scheduler 一步（用 dataclass，兼容不同 diffusers 版本）
-        sched_out = scheduler.step(
-            noise_pred, timestep, latents, return_dict=True, **extra_step_kwargs
-        )
-        # 标准字段名
+        # scheduler 一步
+        sched_out = scheduler.step(noise_pred, timestep, latents, return_dict=True, **extra_step_kwargs)
         latents = sched_out.prev_sample
 
-        # 兼容：优先取 denoised；否则取 pred_original_sample；再否则退化为 prev_sample
-        denoised_like = None
         if hasattr(sched_out, "denoised") and sched_out.denoised is not None:
             denoised_like = sched_out.denoised
         elif hasattr(sched_out, "pred_original_sample") and sched_out.pred_original_sample is not None:
             denoised_like = sched_out.pred_original_sample
-        else:
-            denoised_like = latents  # 退化：没有“干净样本”就用当前样本（最后一步已接近 x0）
 
     # ===== 解码 =====
-    # latents = denoised / sigma_data
-    # 若 scheduler 没给“干净样本”，就用最后的 latents 作为退化方案
     if denoised_like is None:
         denoised_like = latents
     latents = denoised_like / sigma_data
     pred = vae.decode(latents / vae.config.scaling_factor, return_dict=False)[0].float().clamp(-1, 1)
 
-    # ===== 保存（保持你的逻辑）=====
+    # ===== 保存 =====
     os.makedirs(os.path.dirname(out_base), exist_ok=True)
     unnorm_minus1_1_to_pil(ref_img[0]).save(out_base + "_ref.jpg")
     unnorm_minus1_1_to_pil(smpl_img[0]).save(out_base + "_smpl.jpg")
@@ -560,12 +572,19 @@ def main():
         for k in range(1, args.trials_per_id + 1):
             torch.manual_seed(args.seed + hash((pid, ref['typ'], ref['view'], ref['stem'], smpl['typ'], smpl['view'], smpl['stem'], k)) % (2**31-1))
             base = os.path.join(save_dir, f"{smpl['stem']}_try{k:02d}")
-            infer_one_1step_img2img(
+            # infer_one_1step_img2img(
+            #     ref_t, smpl_t,
+            #     transformer, vae, clip_model, clip_proc, id_proj, smpl_proj,
+            #     max_timesteps=args.max_timesteps, guidance_scale=args.guidance_scale,
+            #     out_base=base, device=device, sigma_data=sigma_data,
+            #     # scheduler=scheduler  # <== 传入 scheduler
+            # )
+            infer_one_1step_img2img2(
                 ref_t, smpl_t,
                 transformer, vae, clip_model, clip_proc, id_proj, smpl_proj,
                 max_timesteps=args.max_timesteps, guidance_scale=args.guidance_scale,
                 out_base=base, device=device, sigma_data=sigma_data,
-                # scheduler=scheduler  # <== 传入 scheduler
+                scheduler=scheduler  # <== 传入 scheduler
             )
             # 可选：保存 smpl 对应 rgb 作对照
             try:
