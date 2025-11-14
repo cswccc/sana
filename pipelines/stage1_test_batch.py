@@ -12,7 +12,8 @@ from tqdm.auto import tqdm
 
 import inspect
 from accelerate import Accelerator
-from diffusers import DPMSolverMultistepScheduler  # 只用来取 sigma_data
+# from diffusers import DPMSolverMultistepScheduler  # 只用来取 sigma_data
+from diffusers.schedulers import SCMScheduler
 from diffusers.models import AutoencoderDC, SanaTransformer2DModel
 from transformers import CLIPVisionModelWithProjection, CLIPImageProcessor
 
@@ -318,138 +319,162 @@ def compute_density_for_timestep_sampling_scm(
     
 @torch.no_grad()
 def infer_one_1step_img2img2(
-    ref_img: torch.Tensor, smpl_img: torch.Tensor,
-    transformer, vae, clip_model, clip_proc, id_proj, smpl_proj,
-    max_timesteps: float, guidance_scale: float,
-    out_base: str, device: torch.device, sigma_data: float,
-    scheduler
+    ref_img: torch.Tensor,
+    smpl_img: torch.Tensor,
+    transformer,
+    vae,
+    clip_model,
+    clip_proc,
+    id_proj,
+    smpl_proj,
+    max_timesteps: float,
+    guidance_scale: float,
+    out_base: str,
+    device: torch.device,
+    sigma_data: float,
+    scheduler,
+    num_inference_steps: int = 2,
+    intermediate_timesteps: float = 1.3,
 ):
-    # ===== 条件 token =====
+    """
+    纯噪声起步的 Sana-Sprint 采样版本：
+      - 不再用 compute_density_for_timestep_sampling_scm
+      - scheduler 用自己的 timesteps
+      - transformer 用从 timesteps 推出来的 SCM 标量 s
+    """
+    # ===== 1. 条件 token（跟你原来一样） =====
     ref_inputs  = clip_proc(images=[unnorm_minus1_1_to_pil(ref_img[0])],  return_tensors="pt").to(device)
     smpl_inputs = clip_proc(images=[unnorm_minus1_1_to_pil(smpl_img[0])], return_tensors="pt").to(device)
     ref_feat  = clip_model(**ref_inputs).image_embeds
     smpl_feat = clip_model(**smpl_inputs).image_embeds
 
-    id_tokens   = id_proj(ref_feat)
-    cond_tokens = torch.cat([id_tokens, smpl_proj(smpl_feat)], dim=1) if smpl_proj is not None else id_tokens
+    id_tokens = id_proj(ref_feat)                                                   # [B, T_id, C]
+    if smpl_proj is not None:
+        smpl_tokens = smpl_proj(smpl_feat)                                          # [B, T_smpl, C]
+        cond_tokens = torch.cat([id_tokens, smpl_tokens], dim=1)                    # [B, T, C]
+    else:
+        cond_tokens = id_tokens
     B = cond_tokens.shape[0]
+
     enc_mask = torch.ones(B, cond_tokens.shape[1], device=device, dtype=torch.long)
 
-    # ===== guidance =====
+    # ===== 2. guidance（跟训练时逻辑一致） =====
     model_dtype = next(transformer.parameters()).dtype
     guidance_enabled = bool(getattr(transformer.config, "guidance_embeds", False))
     gs_in_model = float(getattr(transformer.config, "guidance_embeds_scale", 1.0))
-    guidance_arg = (
-        torch.full((B,), guidance_scale * gs_in_model, device=device, dtype=cond_tokens.dtype)
-        if guidance_enabled else None
-    )
+    if guidance_enabled:
+        guidance_arg = torch.full(
+            (B,),
+            guidance_scale * gs_in_model,
+            device=device,
+            dtype=cond_tokens.dtype,
+        )
+    else:
+        guidance_arg = None
 
-    # ===== timesteps =====
-    num_inference_steps = 2
-    intermediate_timesteps = 1.3
-    sched_timesteps, num_inference_steps = retrieve_timesteps(
+    # ===== 3. timesteps：完全照 scheduler 的节奏 =====
+    timesteps, num_inference_steps = retrieve_timesteps(
         scheduler,
         num_inference_steps=num_inference_steps,
         device=device,
+        timesteps=None,
+        sigmas=None,
+        max_timesteps=max_timesteps,
+        intermediate_timesteps=intermediate_timesteps,
     )
-    if getattr(scheduler.config, "prediction_type", None) == "trigflow":
-        scheduler.register_to_config(prediction_type="epsilon")
-    if hasattr(scheduler, "set_begin_index"):
-        scheduler.set_begin_index(0)
+    # 官方 SanaSprint 会把最后一个时间点去掉（最后一步只用 denoised）
+    timesteps = timesteps[:-1]
 
-    # ===== SCM 角度序列 =====
-    if num_inference_steps == 2:
-        angles = torch.tensor([0.0, float(intermediate_timesteps), float(max_timesteps)],
-                              device=device, dtype=torch.float32)
-    else:
-        angles = torch.linspace(0.0, float(max_timesteps), num_inference_steps + 1,
-                                device=device, dtype=torch.float32)
-
-    # ===== 初始化 latent =====
+    # ===== 4. 纯噪声 latent 初始化 =====
     height, width = ref_img.shape[2], ref_img.shape[3]
     latent_channels = transformer.config.in_channels
-    vae_scale_factor = 2 ** (len(vae.config.encoder_block_out_channels) - 1) \
-        if hasattr(vae.config, "encoder_block_out_channels") else 32
+    if hasattr(vae.config, "encoder_block_out_channels"):
+        vae_scale_factor = 2 ** (len(vae.config.encoder_block_out_channels) - 1)
+    else:
+        vae_scale_factor = 32  # Sana-Sprint 默认 32，下不下行你可以 print 一下 config 确认
 
     latents = torch.randn(
-        B, latent_channels, height // vae_scale_factor, width // vae_scale_factor,
-        device=device, dtype=torch.float32
+        B,
+        latent_channels,
+        height // vae_scale_factor,
+        width // vae_scale_factor,
+        device=device,
+        dtype=torch.float32,
     ) * sigma_data
 
-    # ===== scheduler.step 额外参数 =====
+    # ===== 5. scheduler.step 的额外参数（eta / generator） =====
     def _prepare_extra_step_kwargs(scheduler_obj):
         extra = {}
         sig = set(inspect.signature(scheduler_obj.step).parameters.keys())
-        if "eta" in sig:        extra["eta"] = 0.0
-        if "generator" in sig:  extra["generator"] = None
+        if "eta" in sig:
+            extra["eta"] = 0.0
+        if "generator" in sig:
+            extra["generator"] = None
         return extra
+
     extra_step_kwargs = _prepare_extra_step_kwargs(scheduler)
 
-    # ===== 去噪循环 =====
+    # ===== 6. 去噪循环：核心修正在这里 =====
     transformer_dtype = transformer.dtype
-    sched_loop  = sched_timesteps[:-1]
-    angle_loop  = angles[:-1]
     denoised_like = None
 
-    for t_sched, t_angle in zip(sched_loop, angle_loop):
-        timestep = compute_density_for_timestep_sampling_scm(
-            batch_size=latents.shape[0],
-            logit_mean=0.2,
-            logit_std=1.6,
-            sigma_data=sigma_data,
-            device=device,
-        )
-        # scheduler 时间步（1D）
-        # timestep = t_sched.expand(latents.shape[0])
+    for t in timesteps:
+        # 6.1 scheduler 的 timestep：直接用 scheduler.timesteps
+        timestep = t.expand(B).to(device)            # [B]
 
-        # x_t / sigma_data
-        latents_model_input = latents / sigma_data
+        # 6.2 x_t / sigma_data
+        latents_model_input = latents / sigma_data   # [B, C, H', W']
 
-        # —— 关键修复：把 s 扩展成 [B] 一维 —— #
-        s_scalar = torch.sin(timestep) / (torch.cos(timestep) + torch.sin(timestep))  # 标量
-        s_b = s_scalar.expand(latents.shape[0]).to(dtype=transformer_dtype)        # [B]
-        s_bx = s_b.view(-1, 1, 1, 1)                                              # [B,1,1,1]
+        # 6.3 从 scheduler 的 timestep 推出 SCM 标量 s
+        scm_timestep = torch.sin(timestep) / (torch.cos(timestep) + torch.sin(timestep))  # [B]
+        s = scm_timestep.view(-1, 1, 1, 1)                                              # [B,1,1,1]
 
-        denom = torch.sqrt(s_bx**2 + (1 - s_bx)**2)
+        denom = torch.sqrt(s**2 + (1 - s) ** 2)
         latent_model_input = latents_model_input * denom
 
-        # 前向
+        # 6.4 进 transformer：timestep 传的是 scm_timestep（即 s），而不是 scheduler 的 t
         noise_pred = transformer(
             hidden_states=latent_model_input.to(dtype=transformer_dtype),
             encoder_hidden_states=cond_tokens.to(dtype=transformer_dtype),
             encoder_attention_mask=enc_mask,
             guidance=guidance_arg,
-            timestep=s_b,                     # ✅ 传 1D [B]，不再是标量
+            timestep=scm_timestep.to(dtype=transformer_dtype),
             return_dict=False,
         )[0]
 
-        # trigflow -> eps
+        # 6.5 从 trigflow 输出还原回 eps 形式（跟训练完全一致）
         noise_pred = (
-            (1 - 2 * s_bx) * latent_model_input
-            + (1 - 2 * s_bx + 2 * s_bx**2) * noise_pred
+            (1 - 2 * s) * latent_model_input
+            + (1 - 2 * s + 2 * s**2) * noise_pred
         ) / denom
         noise_pred = noise_pred.float() * sigma_data
 
-        # scheduler 一步
-        sched_out = scheduler.step(noise_pred, timestep, latents, return_dict=True, **extra_step_kwargs)
-        latents = sched_out.prev_sample
+        # 6.6 scheduler 往前走一步：这里的 timestep 是 scheduler 的 t
+        latents, denoised = scheduler.step(
+            noise_pred,
+            timestep,
+            latents,
+            return_dict=False,
+            **extra_step_kwargs,
+        )
 
-        if hasattr(sched_out, "denoised") and sched_out.denoised is not None:
-            denoised_like = sched_out.denoised
-        elif hasattr(sched_out, "pred_original_sample") and sched_out.pred_original_sample is not None:
-            denoised_like = sched_out.pred_original_sample
+        # 有的 scheduler 会额外给“去噪后的 latent”
+        denoised_like = denoised
 
-    # ===== 解码 =====
+    # ===== 7. 解码成图 =====
     if denoised_like is None:
         denoised_like = latents
-    latents = denoised_like / sigma_data
-    pred = vae.decode(latents / vae.config.scaling_factor, return_dict=False)[0].float().clamp(-1, 1)
 
-    # ===== 保存 =====
+    latents = denoised_like / sigma_data
+    latents = (latents / vae.config.scaling_factor).to(vae.dtype)
+    pred = vae.decode(latents, return_dict=False)[0].float().clamp(-1, 1)
+
+    # ===== 8. 保存可视化 =====
     os.makedirs(os.path.dirname(out_base), exist_ok=True)
     unnorm_minus1_1_to_pil(ref_img[0]).save(out_base + "_ref.jpg")
     unnorm_minus1_1_to_pil(smpl_img[0]).save(out_base + "_smpl.jpg")
     unnorm_minus1_1_to_pil(pred[0]).save(out_base + "_pred.jpg")
+
 
 # ---------------- main ----------------
 def main():
@@ -501,7 +526,8 @@ def main():
     vae = AutoencoderDC.from_pretrained(args.model_id, subfolder="vae")
     transformer = SanaTransformer2DModel.from_pretrained(args.model_id, subfolder="transformer")
     # 只为拿到 sigma_data（与训练一致）
-    scheduler = DPMSolverMultistepScheduler.from_pretrained(args.model_id, subfolder="scheduler")
+    # scheduler = DPMSolverMultistepScheduler.from_pretrained(args.model_id, subfolder="scheduler")
+    scheduler = SCMScheduler.from_pretrained(args.model_id, subfolder="scheduler")
     sigma_data = float(scheduler.config.sigma_data)
 
     # LoRA 结构（与训练一致）
