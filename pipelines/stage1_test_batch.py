@@ -610,7 +610,8 @@ def main():
                 transformer, vae, clip_model, clip_proc, id_proj, smpl_proj,
                 max_timesteps=args.max_timesteps, guidance_scale=args.guidance_scale,
                 out_base=base, device=device, sigma_data=sigma_data,
-                scheduler=scheduler  # <== 传入 scheduler
+                scheduler=scheduler,  # <== 传入 scheduler
+                num_inference_steps=2
             )
             # 可选：保存 smpl 对应 rgb 作对照
             try:

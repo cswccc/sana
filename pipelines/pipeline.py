@@ -12,13 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import html
 import inspect
+import re
+import urllib.parse as ul
 import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from transformers import CLIPVisionModelWithProjection, CLIPImageProcessor
+from transformers import (
+    CLIPVisionModelWithProjection,
+    CLIPImageProcessor,
+    Gemma2Model,
+    GemmaTokenizer,
+    GemmaTokenizerFast,
+)
 
 from diffusers.callbacks import MultiPipelineCallbacks, PipelineCallback
 from diffusers.image_processor import PipelineImageInput, PixArtImageProcessor
@@ -26,9 +35,15 @@ from diffusers.loaders import SanaLoraLoaderMixin
 from diffusers.models import AutoencoderDC, SanaTransformer2DModel
 from diffusers.schedulers import SCMScheduler
 from diffusers.utils import (
+    BACKENDS_MAPPING,
+    USE_PEFT_BACKEND,
+    is_bs4_available,
+    is_ftfy_available,
     is_torch_xla_available,
     logging,
     replace_example_docstring,
+    scale_lora_layers,
+    unscale_lora_layers,
 )
 from diffusers.utils.torch_utils import get_device, is_torch_version, randn_tensor
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
@@ -45,6 +60,12 @@ else:
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
+if is_bs4_available():
+    from bs4 import BeautifulSoup
+
+if is_ftfy_available():
+    import ftfy
+
 EXAMPLE_DOC_STRING = """
     Examples:
         ```py
@@ -57,6 +78,11 @@ EXAMPLE_DOC_STRING = """
         ... )
         >>> pipe.to("cuda")
 
+        >>> # Using text prompt
+        >>> image = pipe(prompt="a tiny astronaut hatching from an egg on the moon")[0]
+        >>> image[0].save("output.png")
+        
+        >>> # Using image conditions
         >>> ref_image = Image.open("ref.jpg")
         >>> smpl_image = Image.open("smpl.jpg")
         >>> image = pipe(ref_image=ref_image, smpl_image=smpl_image)[0]
@@ -136,32 +162,49 @@ def retrieve_timesteps(
 
 class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin):
     r"""
-    Pipeline for image-to-image generation using [SANA-Sprint](https://huggingface.co/papers/2503.09641)
-    with CLIP image conditioning instead of text prompts.
+    Pipeline for image generation using [SANA-Sprint](https://huggingface.co/papers/2503.09641)
+    with support for both text prompts and CLIP image conditioning.
     """
 
-    model_cpu_offload_seq = "clip_model->transformer->vae"
+    # fmt: off
+    bad_punct_regex = re.compile(r"[" + "#®•©™&@·º½¾¿¡§~" + r"\)" + r"\(" + r"\]" + r"\[" + r"\}" + r"\{"
+                                  + r"\|" + "\\" + r"\/" + r"\*" + r"]{1,}")
+    # fmt: on
+
+    model_cpu_offload_seq = "text_encoder->clip_model->transformer->vae"
     _callback_tensor_inputs = ["latents", "prompt_embeds"]
 
     def __init__(
         self,
-        clip_model: CLIPVisionModelWithProjection,
-        clip_image_processor: CLIPImageProcessor,
         vae: AutoencoderDC,
         transformer: SanaTransformer2DModel,
         scheduler: SCMScheduler,
+        tokenizer: Optional[Union[GemmaTokenizer, GemmaTokenizerFast]] = None,
+        text_encoder: Optional[Gemma2Model] = None,
+        clip_model: Optional[CLIPVisionModelWithProjection] = None,
+        clip_image_processor: Optional[CLIPImageProcessor] = None,
         id_proj: Optional[torch.nn.Module] = None,
         smpl_proj: Optional[torch.nn.Module] = None,
     ):
         super().__init__()
 
-        self.register_modules(
-            clip_model=clip_model,
-            clip_image_processor=clip_image_processor,
-            vae=vae,
-            transformer=transformer,
-            scheduler=scheduler,
-        )
+        # Register modules
+        modules_to_register = {
+            "vae": vae,
+            "transformer": transformer,
+            "scheduler": scheduler,
+        }
+        
+        if tokenizer is not None:
+            modules_to_register["tokenizer"] = tokenizer
+        if text_encoder is not None:
+            modules_to_register["text_encoder"] = text_encoder
+        if clip_model is not None:
+            modules_to_register["clip_model"] = clip_model
+        if clip_image_processor is not None:
+            modules_to_register["clip_image_processor"] = clip_image_processor
+        
+        self.register_modules(**modules_to_register)
         
         # Store projectors as attributes (they will be handled separately during save/load)
         self.id_proj = id_proj
@@ -203,6 +246,185 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
         """
         self.vae.disable_tiling()
 
+    # Copied from diffusers.pipelines.sana.pipeline_sana_sprint.SanaSprintPipeline._get_gemma_prompt_embeds
+    def _get_gemma_prompt_embeds(
+        self,
+        prompt: Union[str, List[str]],
+        device: torch.device,
+        dtype: torch.dtype,
+        clean_caption: bool = False,
+        max_sequence_length: int = 300,
+        complex_human_instruction: Optional[List[str]] = None,
+    ):
+        r"""
+        Encodes the prompt into text encoder hidden states.
+
+        Args:
+            prompt (`str` or `List[str]`, *optional*):
+                prompt to be encoded
+            device: (`torch.device`, *optional*):
+                torch device to place the resulting embeddings on
+            clean_caption (`bool`, defaults to `False`):
+                If `True`, the function will preprocess and clean the provided caption before encoding.
+            max_sequence_length (`int`, defaults to 300): Maximum sequence length to use for the prompt.
+            complex_human_instruction (`list[str]`, defaults to `complex_human_instruction`):
+                If `complex_human_instruction` is not empty, the function will use the complex Human instruction for
+                the prompt.
+        """
+        prompt = [prompt] if isinstance(prompt, str) else prompt
+
+        if getattr(self, "tokenizer", None) is not None:
+            self.tokenizer.padding_side = "right"
+
+        prompt = self._text_preprocessing(prompt, clean_caption=clean_caption)
+
+        # prepare complex human instruction
+        if not complex_human_instruction:
+            max_length_all = max_sequence_length
+        else:
+            chi_prompt = "\n".join(complex_human_instruction)
+            prompt = [chi_prompt + p for p in prompt]
+            num_chi_prompt_tokens = len(self.tokenizer.encode(chi_prompt))
+            max_length_all = num_chi_prompt_tokens + max_sequence_length - 2
+
+        text_inputs = self.tokenizer(
+            prompt,
+            padding="max_length",
+            max_length=max_length_all,
+            truncation=True,
+            add_special_tokens=True,
+            return_tensors="pt",
+        )
+        text_input_ids = text_inputs.input_ids
+
+        prompt_attention_mask = text_inputs.attention_mask
+        
+        # Ensure text_encoder is on the correct device
+        text_encoder_device = next(self.text_encoder.parameters()).device
+        if text_encoder_device != device:
+            # Use text_encoder's device if it's different
+            device = text_encoder_device
+        
+        text_input_ids = text_input_ids.to(device)
+        prompt_attention_mask = prompt_attention_mask.to(device)
+
+        # Check if text_encoder supports attention_mask parameter
+        text_encoder_sig = inspect.signature(self.text_encoder.forward)
+        text_encoder_params = set(text_encoder_sig.parameters.keys())
+        
+        if "attention_mask" in text_encoder_params:
+            prompt_embeds = self.text_encoder(text_input_ids, attention_mask=prompt_attention_mask)
+        else:
+            # If attention_mask is not supported, call without it
+            prompt_embeds = self.text_encoder(text_input_ids)
+        
+        # Handle different return formats
+        # BaseModelOutputWithPast can be indexed with [0] to get hidden states
+        # or has last_hidden_state attribute
+        if hasattr(prompt_embeds, 'last_hidden_state'):
+            prompt_embeds = prompt_embeds.last_hidden_state
+        elif isinstance(prompt_embeds, (tuple, list)):
+            prompt_embeds = prompt_embeds[0]
+        else:
+            # Try indexing (BaseModelOutputWithPast supports [0] indexing)
+            try:
+                prompt_embeds = prompt_embeds[0]
+            except (TypeError, KeyError, AttributeError):
+                # Fallback: try to get last_hidden_state if available
+                if hasattr(prompt_embeds, 'last_hidden_state'):
+                    prompt_embeds = prompt_embeds.last_hidden_state
+                else:
+                    raise ValueError(f"Unable to extract hidden states from text_encoder output: {type(prompt_embeds)}")
+        
+        prompt_embeds = prompt_embeds.to(dtype=dtype, device=device)
+
+        return prompt_embeds, prompt_attention_mask
+
+    def encode_prompt(
+        self,
+        prompt: Union[str, List[str]],
+        num_images_per_prompt: int = 1,
+        device: Optional[torch.device] = None,
+        prompt_embeds: Optional[torch.Tensor] = None,
+        prompt_attention_mask: Optional[torch.Tensor] = None,
+        clean_caption: bool = False,
+        max_sequence_length: int = 300,
+        complex_human_instruction: Optional[List[str]] = None,
+        lora_scale: Optional[float] = None,
+    ):
+        r"""
+        Encodes the prompt into text encoder hidden states.
+
+        Args:
+            prompt (`str` or `List[str]`, *optional*):
+                prompt to be encoded
+
+            num_images_per_prompt (`int`, *optional*, defaults to 1):
+                number of images that should be generated per prompt
+            device: (`torch.device`, *optional*):
+                torch device to place the resulting embeddings on
+            prompt_embeds (`torch.Tensor`, *optional*):
+                Pre-generated text embeddings. Can be used to easily tweak text inputs, *e.g.* prompt weighting. If not
+                provided, text embeddings will be generated from `prompt` input argument.
+            clean_caption (`bool`, defaults to `False`):
+                If `True`, the function will preprocess and clean the provided caption before encoding.
+            max_sequence_length (`int`, defaults to 300): Maximum sequence length to use for the prompt.
+            complex_human_instruction (`list[str]`, defaults to `complex_human_instruction`):
+                If `complex_human_instruction` is not empty, the function will use the complex Human instruction for
+                the prompt.
+        """
+
+        if device is None:
+            device = self._execution_device
+
+        if self.text_encoder is not None:
+            dtype = self.text_encoder.dtype
+        else:
+            dtype = None
+
+        # set lora scale so that monkey patched LoRA
+        # function of text encoder can correctly access it
+        if lora_scale is not None and isinstance(self, SanaLoraLoaderMixin):
+            self._lora_scale = lora_scale
+
+            # dynamically adjust the LoRA scale
+            if self.text_encoder is not None and USE_PEFT_BACKEND:
+                scale_lora_layers(self.text_encoder, lora_scale)
+
+        if getattr(self, "tokenizer", None) is not None:
+            self.tokenizer.padding_side = "right"
+
+        # See Section 3.1. of the paper.
+        max_length = max_sequence_length
+        select_index = [0] + list(range(-max_length + 1, 0))
+
+        if prompt_embeds is None:
+            prompt_embeds, prompt_attention_mask = self._get_gemma_prompt_embeds(
+                prompt=prompt,
+                device=device,
+                dtype=dtype,
+                clean_caption=clean_caption,
+                max_sequence_length=max_sequence_length,
+                complex_human_instruction=complex_human_instruction,
+            )
+
+            prompt_embeds = prompt_embeds[:, select_index]
+            prompt_attention_mask = prompt_attention_mask[:, select_index]
+
+        bs_embed, seq_len, _ = prompt_embeds.shape
+        # duplicate text embeddings and attention mask for each generation per prompt, using mps friendly method
+        prompt_embeds = prompt_embeds.repeat(1, num_images_per_prompt, 1)
+        prompt_embeds = prompt_embeds.view(bs_embed * num_images_per_prompt, seq_len, -1)
+        prompt_attention_mask = prompt_attention_mask.view(bs_embed, -1)
+        prompt_attention_mask = prompt_attention_mask.repeat(num_images_per_prompt, 1)
+
+        if self.text_encoder is not None:
+            if isinstance(self, SanaLoraLoaderMixin) and USE_PEFT_BACKEND:
+                # Retrieve the original scale by scaling back the LoRA layers
+                unscale_lora_layers(self.text_encoder, lora_scale)
+
+        return prompt_embeds, prompt_attention_mask
+
     def encode_images(
         self,
         ref_image: PipelineImageInput,
@@ -236,7 +458,7 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
 
         # Generate ID tokens from reference image
         if self.id_proj is None:
-            raise ValueError("id_proj must be provided when initializing the pipeline")
+            raise ValueError("id_proj must be provided when using image conditioning")
         
         id_tokens = self.id_proj(ref_feat)
 
@@ -282,15 +504,156 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
             extra_step_kwargs["generator"] = generator
         return extra_step_kwargs
 
+    # Copied from diffusers.pipelines.deepfloyd_if.pipeline_if.IFPipeline._text_preprocessing
+    def _text_preprocessing(self, text, clean_caption=False):
+        if clean_caption and not is_bs4_available():
+            logger.warning(BACKENDS_MAPPING["bs4"][-1].format("Setting `clean_caption=True`"))
+            logger.warning("Setting `clean_caption` to False...")
+            clean_caption = False
+
+        if clean_caption and not is_ftfy_available():
+            logger.warning(BACKENDS_MAPPING["ftfy"][-1].format("Setting `clean_caption=True`"))
+            logger.warning("Setting `clean_caption` to False...")
+            clean_caption = False
+
+        if not isinstance(text, (tuple, list)):
+            text = [text]
+
+        def process(text: str):
+            if clean_caption:
+                text = self._clean_caption(text)
+                text = self._clean_caption(text)
+            else:
+                text = text.lower().strip()
+            return text
+
+        return [process(t) for t in text]
+
+    # Copied from diffusers.pipelines.deepfloyd_if.pipeline_if.IFPipeline._clean_caption
+    def _clean_caption(self, caption):
+        caption = str(caption)
+        caption = ul.unquote_plus(caption)
+        caption = caption.strip().lower()
+        caption = re.sub("<person>", "person", caption)
+        # urls:
+        caption = re.sub(
+            r"\b((?:https?:(?:\/{1,3}|[a-zA-Z0-9%])|[a-zA-Z0-9.\-]+[.](?:com|co|ru|net|org|edu|gov|it)[\w/-]*\b\/?(?!@)))",  # noqa
+            "",
+            caption,
+        )  # regex for urls
+        caption = re.sub(
+            r"\b((?:www:(?:\/{1,3}|[a-zA-Z0-9%])|[a-zA-Z0-9.\-]+[.](?:com|co|ru|net|org|edu|gov|it)[\w/-]*\b\/?(?!@)))",  # noqa
+            "",
+            caption,
+        )  # regex for urls
+        # html:
+        caption = BeautifulSoup(caption, features="html.parser").text
+
+        # @<nickname>
+        caption = re.sub(r"@[\w\d]+\b", "", caption)
+
+        # 31C0—31EF CJK Strokes
+        # 31F0—31FF Katakana Phonetic Extensions
+        # 3200—32FF Enclosed CJK Letters and Months
+        # 3300—33FF CJK Compatibility
+        # 3400—4DBF CJK Unified Ideographs Extension A
+        # 4DC0—4DFF Yijing Hexagram Symbols
+        # 4E00—9FFF CJK Unified Ideographs
+        caption = re.sub(r"[\u31c0-\u31ef]+", "", caption)
+        caption = re.sub(r"[\u31f0-\u31ff]+", "", caption)
+        caption = re.sub(r"[\u3200-\u32ff]+", "", caption)
+        caption = re.sub(r"[\u3300-\u33ff]+", "", caption)
+        caption = re.sub(r"[\u3400-\u4dbf]+", "", caption)
+        caption = re.sub(r"[\u4dc0-\u4dff]+", "", caption)
+        caption = re.sub(r"[\u4e00-\u9fff]+", "", caption)
+        #######################################################
+
+        # все виды тире / all types of dash --> "-"
+        caption = re.sub(
+            r"[\u002D\u058A\u05BE\u1400\u1806\u2010-\u2015\u2E17\u2E1A\u2E3A\u2E3B\u2E40\u301C\u3030\u30A0\uFE31\uFE32\uFE58\uFE63\uFF0D]+",  # noqa
+            "-",
+            caption,
+        )
+
+        # кавычки к одному стандарту
+        caption = re.sub(r"[`´«»""¨]", '"', caption)
+        caption = re.sub(r"['']", "'", caption)
+
+        # &quot;
+        caption = re.sub(r"&quot;?", "", caption)
+        # &amp
+        caption = re.sub(r"&amp", "", caption)
+
+        # ip addresses:
+        caption = re.sub(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", " ", caption)
+
+        # article ids:
+        caption = re.sub(r"\d:\d\d\s+$", "", caption)
+
+        # \n
+        caption = re.sub(r"\\n", " ", caption)
+
+        # "#123"
+        caption = re.sub(r"#\d{1,3}\b", "", caption)
+        # "#12345.."
+        caption = re.sub(r"#\d{5,}\b", "", caption)
+        # "123456.."
+        caption = re.sub(r"\b\d{6,}\b", "", caption)
+        # filenames:
+        caption = re.sub(r"[\S]+\.(?:png|jpg|jpeg|bmp|webp|eps|pdf|apk|mp4)", "", caption)
+
+        #
+        caption = re.sub(r"[\"\']{2,}", r'"', caption)  # """AUSVERKAUFT"""
+        caption = re.sub(r"[\.]{2,}", r" ", caption)  # """AUSVERKAUFT"""
+
+        caption = re.sub(self.bad_punct_regex, r" ", caption)  # ***AUSVERKAUFT***, #AUSVERKAUFT
+        caption = re.sub(r"\s+\.\s+", r" ", caption)  # " . "
+
+        # this-is-my-cute-cat / this_is_my_cute_cat
+        regex2 = re.compile(r"(?:\-|\_)")
+        if len(re.findall(regex2, caption)) > 3:
+            caption = re.sub(regex2, " ", caption)
+
+        caption = ftfy.fix_text(caption)
+        caption = html.unescape(html.unescape(caption))
+
+        caption = re.sub(r"\b[a-zA-Z]{1,3}\d{3,15}\b", "", caption)  # jc6640
+        caption = re.sub(r"\b[a-zA-Z]+\d+[a-zA-Z]+\b", "", caption)  # jc6640vc
+        caption = re.sub(r"\b\d+[a-zA-Z]+\d+\b", "", caption)  # 6640vc231
+
+        caption = re.sub(r"(worldwide\s+)?(free\s+)?shipping", "", caption)
+        caption = re.sub(r"(free\s)?download(\sfree)?", "", caption)
+        caption = re.sub(r"\bclick\b\s(?:for|on)\s\w+", "", caption)
+        caption = re.sub(r"\b(?:png|jpg|jpeg|bmp|webp|eps|pdf|apk|mp4)(\simage[s]?)?", "", caption)
+        caption = re.sub(r"\bpage\s+\d+\b", "", caption)
+
+        caption = re.sub(r"\b\d*[a-zA-Z]+\d+[a-zA-Z]+\d+[a-zA-Z\d]*\b", r" ", caption)  # j2d1a2a...
+
+        caption = re.sub(r"\b\d+\.?\d*[xх×]\d+\.?\d*\b", "", caption)
+
+        caption = re.sub(r"\b\s+\:\s+", r": ", caption)
+        caption = re.sub(r"(\D[,\./])\b", r"\1 ", caption)
+        caption = re.sub(r"\s+", " ", caption)
+
+        caption.strip()
+
+        caption = re.sub(r"^[\"\']([\w\W]+)[\"\']$", r"\1", caption)
+        caption = re.sub(r"^[\'\_,\-\:;]", r"", caption)
+        caption = re.sub(r"[\'\_,\-\:\-\+]$", r"", caption)
+        caption = re.sub(r"^\.\S+$", "", caption)
+
+        return caption.strip()
+
     def check_inputs(
         self,
-        ref_image,
-        height,
-        width,
-        num_inference_steps,
-        timesteps,
-        max_timesteps,
-        intermediate_timesteps,
+        prompt=None,
+        ref_image=None,
+        height=None,
+        width=None,
+        num_inference_steps=None,
+        timesteps=None,
+        max_timesteps=None,
+        intermediate_timesteps=None,
         callback_on_step_end_tensor_inputs=None,
         prompt_embeds=None,
         prompt_attention_mask=None,
@@ -305,8 +668,22 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
                 f"`callback_on_step_end_tensor_inputs` has to be in {self._callback_tensor_inputs}, but found {[k for k in callback_on_step_end_tensor_inputs if k not in self._callback_tensor_inputs]}"
             )
 
-        if ref_image is None:
-            raise ValueError("`ref_image` must be provided.")
+        # Check that either prompt or ref_image is provided
+        if prompt is None and ref_image is None and prompt_embeds is None:
+            raise ValueError(
+                "Must provide either `prompt` (for text conditioning) or `ref_image` (for image conditioning) or `prompt_embeds`."
+            )
+
+        if prompt is not None and ref_image is not None:
+            raise ValueError(
+                "Cannot provide both `prompt` and `ref_image`. Please choose either text or image conditioning."
+            )
+
+        if prompt is not None and prompt_embeds is not None:
+            raise ValueError(
+                f"Cannot forward both `prompt`: {prompt} and `prompt_embeds`: {prompt_embeds}. Please make sure to"
+                " only forward one of the two."
+            )
 
         if prompt_embeds is not None and prompt_attention_mask is None:
             raise ValueError("Must provide `prompt_attention_mask` when specifying `prompt_embeds`.")
@@ -372,7 +749,8 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
     @replace_example_docstring(EXAMPLE_DOC_STRING)
     def __call__(
         self,
-        ref_image: PipelineImageInput,
+        prompt: Optional[Union[str, List[str]]] = None,
+        ref_image: Optional[PipelineImageInput] = None,
         smpl_image: Optional[PipelineImageInput] = None,
         num_inference_steps: int = 2,
         timesteps: List[int] = None,
@@ -389,19 +767,24 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
         prompt_attention_mask: Optional[torch.Tensor] = None,
         output_type: Optional[str] = "pil",
         return_dict: bool = True,
+        clean_caption: bool = False,
         use_resolution_binning: bool = True,
         attention_kwargs: Optional[Dict[str, Any]] = None,
         callback_on_step_end: Optional[Callable[[int, int, Dict], None]] = None,
         callback_on_step_end_tensor_inputs: List[str] = ["latents"],
+        max_sequence_length: int = 300,
+        complex_human_instruction: Optional[List[str]] = None,
     ) -> Union[SanaPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
 
         Args:
-            ref_image (`PipelineImageInput`):
-                Reference image to condition the generation.
+            prompt (`str` or `List[str]`, *optional*):
+                The prompt or prompts to guide the image generation. If not defined, one has to pass `ref_image` for image conditioning.
+            ref_image (`PipelineImageInput`, *optional*):
+                Reference image to condition the generation (for image conditioning mode).
             smpl_image (`PipelineImageInput`, *optional*):
-                Sample image to condition the generation. If not provided, only ref_image will be used.
+                Sample image to condition the generation. If not provided, only ref_image will be used (for image conditioning mode).
             num_inference_steps (`int`, *optional*, defaults to 2):
                 The number of denoising steps. More denoising steps usually lead to a higher quality image at the
                 expense of slower inference.
@@ -480,6 +863,7 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
             height, width = self.image_processor.classify_height_width_bin(height, width, ratios=aspect_ratio_bin)
 
         self.check_inputs(
+            prompt=prompt,
             ref_image=ref_image,
             height=height,
             width=width,
@@ -499,6 +883,11 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
         # 2. Determine batch size
         if prompt_embeds is not None:
             batch_size = prompt_embeds.shape[0]
+        elif prompt is not None:
+            if isinstance(prompt, str):
+                batch_size = 1
+            else:
+                batch_size = len(prompt)
         else:
             # Determine batch size from ref_image
             if isinstance(ref_image, (list, tuple)):
@@ -507,18 +896,47 @@ class SanaSprintImageConditionedPipeline(DiffusionPipeline, SanaLoraLoaderMixin)
                 batch_size = 1
 
         device = self._execution_device
+        lora_scale = self.attention_kwargs.get("scale", None) if self.attention_kwargs is not None else None
 
-        # 3. Encode input images
+        # 3. Encode input (prompt or images)
         if prompt_embeds is None:
-            (
-                prompt_embeds,
-                prompt_attention_mask,
-            ) = self.encode_images(
-                ref_image=ref_image,
-                smpl_image=smpl_image,
-                device=device,
-                num_images_per_prompt=num_images_per_prompt,
-            )
+            if prompt is not None:
+                # Text conditioning mode
+                if self.text_encoder is None or self.tokenizer is None:
+                    raise ValueError(
+                        "Text encoder and tokenizer must be provided when using text prompts. "
+                        "Please initialize the pipeline with tokenizer and text_encoder."
+                    )
+                (
+                    prompt_embeds,
+                    prompt_attention_mask,
+                ) = self.encode_prompt(
+                    prompt=prompt,
+                    num_images_per_prompt=num_images_per_prompt,
+                    device=device,
+                    prompt_embeds=prompt_embeds,
+                    prompt_attention_mask=prompt_attention_mask,
+                    clean_caption=clean_caption,
+                    max_sequence_length=max_sequence_length,
+                    complex_human_instruction=complex_human_instruction,
+                    lora_scale=lora_scale,
+                )
+            else:
+                # Image conditioning mode
+                if self.clip_model is None or self.clip_image_processor is None:
+                    raise ValueError(
+                        "CLIP model and image processor must be provided when using image conditioning. "
+                        "Please initialize the pipeline with clip_model and clip_image_processor."
+                    )
+                (
+                    prompt_embeds,
+                    prompt_attention_mask,
+                ) = self.encode_images(
+                    ref_image=ref_image,
+                    smpl_image=smpl_image,
+                    device=device,
+                    num_images_per_prompt=num_images_per_prompt,
+                )
 
         # 4. Prepare timesteps
         timesteps, num_inference_steps = retrieve_timesteps(

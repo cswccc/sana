@@ -1,0 +1,1 @@
+./output_sana_ipadapter/ckpts/step_001000

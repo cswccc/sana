@@ -72,31 +72,31 @@
   # --num-steps 30 \
   # --out-dir ./samples/batch_noise2
 
-  CUDA_VISIBLE_DEVICES=0 accelerate launch pipelines/stage1_test_batch.py \
-  --rgb-root data/scf/SUSTech1K-seq \
-  --smpl-root data/scf/SUSTech1K-seq-smplx-rendered-mesh \
-  --bbox-root data/scf/SUSTech1K-seq-bbox \
-  --partition data/SUSTech1K.json \
-  --model-id pretrained_weights/sana \
-  --ckpt-root ./runs/sana_ipadapter_bs16_imgs512_accumulate4_new_timestep/ckpts \
-  --clip-path pretrained_weights/clip-image \
-  --image-size 512 \
-  --use-smpl-tokens --id-tokens 8 --smpl-tokens 4 \
-  --guidance-scale 4.5 \
-  --num-ids 20 --trials-per-id 2 \
-  --out-dir ./samples/output_newt2
+  # CUDA_VISIBLE_DEVICES=0 accelerate launch pipelines/stage1_test_batch.py \
+  # --rgb-root data/scf/SUSTech1K-seq \
+  # --smpl-root data/scf/SUSTech1K-seq-smplx-rendered-mesh \
+  # --bbox-root data/scf/SUSTech1K-seq-bbox \
+  # --partition data/SUSTech1K.json \
+  # --model-id pretrained_weights/sana \
+  # --ckpt-root ./output_sana_ipadapter/ckpts \
+  # --clip-path pretrained_weights/clip-image \
+  # --image-size 512 \
+  # --use-smpl-tokens --id-tokens 8 --smpl-tokens 4 \
+  # --guidance-scale 4.5 \
+  # --num-ids 20 --trials-per-id 2 \
+  # --out-dir ./samples/output_newt2
 
-  # CUDA_VISIBLE_DEVICES=0 accelerate launch pipelines/stage_test.py \
-  #   --rgb-root data/scf/SUSTech1K-seq \
-  #   --smpl-root data/scf/SUSTech1K-seq-smplx-rendered-mesh \
-  #   --bbox-root data/scf/SUSTech1K-seq-bbox \
-  #   --partition data/SUSTech1K.json \
-  #   --model-id pretrained_weights/sana \
-  #   --ckpt-root ./runs/sana_ipadapter_bs16_imgs512_accumulate4_new_timestep/ckpts \
-  #   --clip-path pretrained_weights/clip-image \
-  #   --image-size 512 \
-  #   --use-smpl-tokens --id-tokens 8 --smpl-tokens 4 \
-  #   --guidance-scale 4.5 \
-  #   --num-steps 2 \
-  #   --num-ids 20 --trials-per-id 2 \
-  #   --out-dir ./samples/output_newt --save-inputs --save-gt
+  CUDA_VISIBLE_DEVICES=0 accelerate launch pipelines/stage_test.py \
+    --rgb-root data/scf/SUSTech1K-seq \
+    --smpl-root data/scf/SUSTech1K-seq-smplx-rendered-mesh \
+    --bbox-root data/scf/SUSTech1K-seq-bbox \
+    --partition data/SUSTech1K.json \
+    --model-id pretrained_weights/sana \
+    --ckpt-root ./output_sana_ipadapter/ckpts \
+    --clip-path pretrained_weights/clip-image \
+    --image-size 512 \
+    --use-smpl-tokens --id-tokens 8 --smpl-tokens 4 \
+    --guidance-scale 4.5 \
+    --num-steps 2 \
+    --num-ids 20 --trials-per-id 2 \
+    --out-dir ./samples/output_newt_3 --save-inputs --save-gt
